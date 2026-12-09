@@ -36,6 +36,32 @@ class ObservacionInput(BaseModel):
     motivo: str = Field(..., min_length=5)
 
 
+def _normalizar(texto: str) -> str:
+    return texto.strip().lower()
+
+
+def _validar_aritmetica(subtotal: float, iva: float, total: float) -> None:
+    """INV-03. El redondeo evita que el error de coma flotante rechace un desvío de 0.01."""
+    desvio = round(abs((subtotal + iva) - total), 6)
+    if desvio > 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail=f"INV-03: subtotal + IVA ({subtotal + iva:.2f}) no coincide con el total ({total:.2f}).",
+        )
+
+
+def _buscar_duplicado(cur, proveedor, numero_factura, estados, excluir_id=None) -> Optional[int]:
+    """INV-02. Devuelve el id de otro comprobante con igual proveedor y factura normalizados."""
+    clave = (_normalizar(proveedor), _normalizar(numero_factura))
+    cur.execute("SELECT id, proveedor, numero_factura, estado FROM pagos ORDER BY id ASC")
+    for fila in cur.fetchall():
+        if fila["id"] == excluir_id or fila["estado"] not in estados:
+            continue
+        if (_normalizar(fila["proveedor"]), _normalizar(fila["numero_factura"])) == clave:
+            return fila["id"]
+    return None
+
+
 @app.get("/", include_in_schema=False)
 def serve_frontend():
     return FileResponse(FRONTEND_INDEX)
@@ -77,19 +103,22 @@ def listar_pagos(estado: Optional[str] = Query(default=None)):
 
 @app.post("/api/pagos", status_code=201)
 def crear_pago(payload: PagoCreate):
+    _validar_aritmetica(payload.subtotal, payload.iva, payload.total)
+
     conn = get_connection()
     cur = conn.cursor()
+    # Bloquea otras escrituras entre el control de duplicados y el INSERT
+    cur.execute("BEGIN IMMEDIATE")
 
-    # Validación parcial de duplicados (BUG sembrado: no normaliza espacios ni mayúsculas/minúsculas)
-    cur.execute(
-        "SELECT id FROM pagos WHERE proveedor = ? AND numero_factura = ?",
-        (payload.proveedor, payload.numero_factura),
+    duplicado = _buscar_duplicado(
+        cur, payload.proveedor, payload.numero_factura, ("pendiente", "aprobado", "observado")
     )
-    if cur.fetchone():
+    if duplicado:
         conn.close()
-        raise HTTPException(status_code=409, detail="Comprobante duplicado para este proveedor.")
-
-    # Nota: falta validación aritmética INV-03 (subtotal + iva == total)
+        raise HTTPException(
+            status_code=409,
+            detail=f"INV-02: comprobante duplicado para este proveedor (ya registrado como #{duplicado}).",
+        )
 
     cur.execute(
         """
@@ -118,6 +147,7 @@ def crear_pago(payload: PagoCreate):
 def aprobar_pago(pago_id: int):
     conn = get_connection()
     cur = conn.cursor()
+    cur.execute("BEGIN IMMEDIATE")
 
     cur.execute("SELECT * FROM pagos WHERE id = ?", (pago_id,))
     pago = cur.fetchone()
@@ -135,8 +165,31 @@ def aprobar_pago(pago_id: int):
             detail=f"Proveedor '{pago['proveedor']}' no está habilitado en el padrón oficial (INV-04).",
         )
 
-    # Nota: faltan validaciones de INV-01 (OC obligatoria si total > 5000),
-    # INV-02 (duplicado normalizado contra aprobados) e INV-03 (coherencia aritmética).
+    # INV-03: coherencia aritmética
+    try:
+        _validar_aritmetica(pago["subtotal"], pago["iva"], pago["total"])
+    except HTTPException:
+        conn.close()  # libera el bloqueo tomado con BEGIN IMMEDIATE
+        raise
+
+    # INV-01: Orden de Compra obligatoria si el total supera USD 5.000
+    if pago["total"] > 5000 and not (pago["oc_numero"] or "").strip():
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail="INV-01: un comprobante de más de USD 5.000 requiere Orden de Compra.",
+        )
+
+    # INV-02: no puede haber otro comprobante aprobado con el mismo proveedor y factura
+    duplicado = _buscar_duplicado(
+        cur, pago["proveedor"], pago["numero_factura"], ("aprobado",), excluir_id=pago_id
+    )
+    if duplicado:
+        conn.close()
+        raise HTTPException(
+            status_code=409,
+            detail=f"INV-02: comprobante duplicado, la factura ya fue aprobada en #{duplicado}.",
+        )
 
     cur.execute(
         "UPDATE pagos SET estado = 'aprobado', observacion = '' WHERE id = ?",
