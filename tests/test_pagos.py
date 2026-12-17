@@ -129,7 +129,75 @@ def test_get_raiz_sirve_el_portal(client):
 def test_get_health(client):
     r = client.get("/health")
     assert r.status_code == 200, "no hay ruta GET /health registrada en backend/main.py"
-    assert r.json() == {"status": "ok"}
+    assert r.json() == {"status": "ok", "service": "nexuscorp-pagos-api"}
+
+
+# --- Lote de Tesorería ---
+
+
+def lote(client):
+    return client.post("/api/pagos/lote-aprobado")
+
+
+def foto_bd(db_path):
+    with closing(sqlite3.connect(db_path)) as conn:
+        return list(conn.iterdump())
+
+
+def test_lote_semilla(client):
+    r = lote(client)
+    assert r.status_code == 200
+    datos = r.json()
+    assert set(datos) == {"cantidad", "monto_total_usd", "comprobantes"}
+    assert datos["cantidad"] == 6
+    assert datos["monto_total_usd"] == 24480.0
+
+
+def test_lote_solo_incluye_aprobados(client, db_path):
+    incluido = insertar(db_path, numero_factura="LOTE-OK", estado="aprobado")
+    excluidos = {
+        insertar(db_path, numero_factura=f"LOTE-{e}", estado=e)
+        for e in ("pendiente", "observado", "rechazado")
+    }
+    comprobantes = lote(client).json()["comprobantes"]
+    ids = {c["id"] for c in comprobantes}
+    assert incluido in ids
+    assert not ids & excluidos
+    assert comprobantes == consultar(
+        db_path, "SELECT * FROM pagos WHERE estado = ? ORDER BY id ASC", ("aprobado",)
+    )
+
+
+def test_lote_suma_correcta(client, db_path):
+    base = lote(client).json()
+    insertar(db_path, numero_factura="LOTE-1", subtotal=0.1, iva=0.0, total=0.1, estado="aprobado")
+    insertar(db_path, numero_factura="LOTE-2", subtotal=0.2, iva=0.0, total=0.2, estado="aprobado")
+    insertar(db_path, numero_factura="LOTE-3", subtotal=999.0, iva=0.0, total=999.0)
+    datos = lote(client).json()
+    assert datos["cantidad"] == base["cantidad"] + 2
+    assert datos["monto_total_usd"] == 24480.3
+
+
+def test_lote_vacio(client, db_path):
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE pagos SET estado = ?", ("pendiente",))
+    r = lote(client)
+    assert r.status_code == 200
+    assert r.json() == {"cantidad": 0, "monto_total_usd": 0, "comprobantes": []}
+
+
+def test_lote_no_modifica_la_base(client, db_path):
+    antes = foto_bd(db_path)
+    assert lote(client).status_code == 200
+    assert foto_bd(db_path) == antes
+
+
+def test_lote_es_idempotente(client, db_path):
+    antes = foto_bd(db_path)
+    respuestas = [lote(client) for _ in range(3)]
+    assert [r.status_code for r in respuestas] == [200] * 3
+    assert respuestas[0].json() == respuestas[1].json() == respuestas[2].json()
+    assert foto_bd(db_path) == antes
 
 
 # --- INV-01: tope sin Orden de Compra ---
@@ -273,6 +341,22 @@ def test_inv03_rechaza_infinito_al_aprobar(client, db_path):
     r = aprobar(client, pid)
     assert estado_de(db_path, pid) == "pendiente", "se aprobó un comprobante infinito"
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("campo", ["subtotal", "iva", "total"])
+@pytest.mark.parametrize("valor", ["NaN", "Infinity", "-Infinity", "1e400", '"nan"'])
+def test_inv03_montos_no_finitos_dan_400_serializable(client, db_path, campo, valor):
+    montos = {"subtotal": "1000", "iva": "210", "total": "1210", campo: valor}
+    cuerpo = (
+        '{"proveedor": "CloudInfra Latam SA", "numero_factura": "TEST-NF", "fecha_emision": "2026-12-10", '
+        + ", ".join(f'"{k}": {v}' for k, v in montos.items())
+        + "}"
+    )
+    antes = consultar(db_path, "SELECT * FROM pagos")
+    r = client.post("/api/pagos", content=cuerpo, headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert "INV-03" in r.json()["detail"]
+    assert consultar(db_path, "SELECT * FROM pagos") == antes
 
 
 # --- INV-04: padrón de proveedores ---

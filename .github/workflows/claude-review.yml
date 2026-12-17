@@ -1,0 +1,36 @@
+name: Claude Code PR Review (NexusCorp)
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  claude-review:
+    if: >
+      github.event_name == 'pull_request' ||
+      contains(github.event.comment.body, '@claude')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Revisión automática con Claude Code
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: "--max-turns 5"
+          prompt: |
+            Revisá este Pull Request contra spec.md y CLAUDE.md en español:
+            1. Verificá que se respeten las 5 reglas invariantes (INV-01 a INV-05).
+            2. Detectá riesgos de seguridad (SQLi, XSS, secretos hardcodeados, falta de validación).
+            3. Señalá si faltan tests en tests/test_pagos.py.
+            Dejá un comentario conciso y accionable en el PR. Nunca apruebes ni hagas merge automáticamente.

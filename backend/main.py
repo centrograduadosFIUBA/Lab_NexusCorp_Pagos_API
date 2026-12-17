@@ -1,10 +1,11 @@
 """API FastAPI — Portal de Aprobación de Pagos NexusCorp."""
+import math
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from backend.database import get_connection, init_db
 
@@ -31,17 +32,42 @@ class PagoCreate(BaseModel):
     iva: float = Field(..., ge=0)
     total: float = Field(..., gt=0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def rechazar_montos_no_finitos(cls, datos):
+        # Antes que gt/ge: el 422 de FastAPI repetiría NaN o Infinity y no sería serializable.
+        if isinstance(datos, dict):
+            for campo in ("subtotal", "iva", "total"):
+                try:
+                    valor = float(datos.get(campo))
+                except OverflowError:
+                    _rechazar_no_finito()
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(valor):
+                    _rechazar_no_finito()
+        return datos
+
 
 class ObservacionInput(BaseModel):
     motivo: str = Field(..., min_length=5)
 
 
 def _normalizar(texto: str) -> str:
-    return texto.strip().lower()
+    return "".join(texto.split()).lower()
+
+
+def _rechazar_no_finito() -> None:
+    raise HTTPException(
+        status_code=400,
+        detail="INV-03: subtotal, IVA y total deben ser números finitos.",
+    )
 
 
 def _validar_aritmetica(subtotal: float, iva: float, total: float) -> None:
     """INV-03. El redondeo evita que el error de coma flotante rechace un desvío de 0.01."""
+    if not all(math.isfinite(monto) for monto in (subtotal, iva, total)):
+        _rechazar_no_finito()
     desvio = round(abs((subtotal + iva) - total), 6)
     if desvio > 0.01:
         raise HTTPException(
@@ -65,6 +91,11 @@ def _buscar_duplicado(cur, proveedor, numero_factura, estados, excluir_id=None) 
 @app.get("/", include_in_schema=False)
 def serve_frontend():
     return FileResponse(FRONTEND_INDEX)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "nexuscorp-pagos-api"}
 
 
 @app.get("/api/resumen")
@@ -141,6 +172,24 @@ def crear_pago(payload: PagoCreate):
     creado = dict(cur.fetchone())
     conn.close()
     return creado
+
+
+@app.post("/api/pagos/lote-aprobado")
+def generar_lote_aprobado():
+    """Lote consolidado de Tesorería. Solo lectura: no modifica ni borra datos (INV-05)."""
+    conn = get_connection()
+    try:
+        filas = conn.execute(
+            "SELECT * FROM pagos WHERE estado = ? ORDER BY id ASC", ("aprobado",)
+        ).fetchall()
+    finally:
+        conn.close()
+    comprobantes = [dict(f) for f in filas]
+    return {
+        "cantidad": len(comprobantes),
+        "monto_total_usd": round(math.fsum(c["total"] for c in comprobantes), 2),
+        "comprobantes": comprobantes,
+    }
 
 
 @app.post("/api/pagos/{pago_id}/aprobar")
