@@ -38,39 +38,38 @@ jobs:
             3. Señalá si faltan tests en tests/test_pagos.py.
             Dejá un comentario conciso y accionable en el PR. Nunca apruebes ni hagas merge automáticamente.
 
+  # claude-code-action no soporta el evento push: este job usa el CLI directamente.
   claude-review-push:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      ANTES: ${{ github.event.before }}
+      DESPUES: ${{ github.sha }}
     steps:
       - name: Checkout repositorio
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Revisión del push con Claude Code
-        id: claude
-        uses: anthropics/claude-code-action@v1
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          claude_args: '--max-turns 10 --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"'
-          prompt: |
-            Revisá en español los cambios de este push a main, entre los commits
-            ${{ github.event.before }} y ${{ github.sha }} (usá git diff; si el primero
-            no existe, usá git show sobre el segundo). Contrastalos con spec.md y CLAUDE.md:
-            1. Verificá que se respeten las 5 reglas invariantes (INV-01 a INV-05).
-            2. Detectá riesgos de seguridad (SQLi, XSS, secretos hardcodeados, falta de validación).
-            3. Señalá si faltan tests en tests/test_pagos.py.
-            Respondé con un informe conciso y accionable. No modifiques archivos.
-
-      - name: Publicar la revisión en el resumen de la corrida
-        if: always() && steps.claude.outputs.execution_file != ''
-        env:
-          ARCHIVO: ${{ steps.claude.outputs.execution_file }}
         run: |
-          {
-            echo "## Revisión de Claude"
-            jq -r '.[] | select(.type == "result") | .result // "Sin resultado."' "$ARCHIVO"
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$ANTHROPIC_API_KEY" ]; then unset ANTHROPIC_API_KEY; fi
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then unset CLAUDE_CODE_OAUTH_TOKEN; fi
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "::error::Falta el secret ANTHROPIC_API_KEY o CLAUDE_CODE_OAUTH_TOKEN (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          npm install -g @anthropic-ai/claude-code
+          informe="$(claude -p "Revisá en español los cambios de este push a main, entre los commits $ANTES y $DESPUES (usá git diff; si el primero no existe, usá git show sobre el segundo). Contrastalos con spec.md y CLAUDE.md:
+          1. Verificá que se respeten las 5 reglas invariantes (INV-01 a INV-05).
+          2. Detectá riesgos de seguridad (SQLi, XSS, secretos hardcodeados, falta de validación).
+          3. Señalá si faltan tests en tests/test_pagos.py.
+          Respondé con un informe conciso y accionable. No modifiques archivos." \
+            --max-turns 10 \
+            --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)")" || { echo "$informe"; exit 1; }
+          printf '## Revisión de Claude\n\n%s\n' "$informe" >> "$GITHUB_STEP_SUMMARY"
