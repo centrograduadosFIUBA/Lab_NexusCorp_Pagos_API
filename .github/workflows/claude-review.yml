@@ -1,6 +1,8 @@
-name: Claude Code PR Review (NexusCorp)
+name: Claude Code Review (NexusCorp)
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize]
   issue_comment:
@@ -15,7 +17,7 @@ jobs:
   claude-review:
     if: >
       github.event_name == 'pull_request' ||
-      contains(github.event.comment.body, '@claude')
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repositorio
@@ -27,6 +29,7 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: "--max-turns 5"
           prompt: |
             Revisá este Pull Request contra spec.md y CLAUDE.md en español:
@@ -34,3 +37,40 @@ jobs:
             2. Detectá riesgos de seguridad (SQLi, XSS, secretos hardcodeados, falta de validación).
             3. Señalá si faltan tests en tests/test_pagos.py.
             Dejá un comentario conciso y accionable en el PR. Nunca apruebes ni hagas merge automáticamente.
+
+  claude-review-push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Revisión del push con Claude Code
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          claude_args: '--max-turns 10 --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"'
+          prompt: |
+            Revisá en español los cambios de este push a main, entre los commits
+            ${{ github.event.before }} y ${{ github.sha }} (usá git diff; si el primero
+            no existe, usá git show sobre el segundo). Contrastalos con spec.md y CLAUDE.md:
+            1. Verificá que se respeten las 5 reglas invariantes (INV-01 a INV-05).
+            2. Detectá riesgos de seguridad (SQLi, XSS, secretos hardcodeados, falta de validación).
+            3. Señalá si faltan tests en tests/test_pagos.py.
+            Respondé con un informe conciso y accionable. No modifiques archivos.
+
+      - name: Publicar la revisión en el resumen de la corrida
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          ARCHIVO: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          {
+            echo "## Revisión de Claude"
+            jq -r '.[] | select(.type == "result") | .result // "Sin resultado."' "$ARCHIVO"
+          } >> "$GITHUB_STEP_SUMMARY"
