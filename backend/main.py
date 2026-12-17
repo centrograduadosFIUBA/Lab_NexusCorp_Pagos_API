@@ -1,4 +1,5 @@
-"""API FastAPI — Portal de Aprobación de Pagos NexusCorp."""
+"""API FastAPI — Portal de Aprobación de Pagos NexusCorp.
+Curso Claude EXPERTO"""
 import math
 from pathlib import Path
 from typing import Optional
